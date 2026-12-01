@@ -1026,6 +1026,16 @@ public class WebRTCModule extends ReactContextBaseJavaModule {
         });
     }
 
+    // RN 0.60 calls onCatalystInstanceDestroy. Newer releases call invalidate directly.
+    @Override
+    public void onCatalystInstanceDestroy() {
+        invalidate();
+    }
+
+    public void invalidate() {
+        getUserMediaImpl.invalidate();
+    }
+
     @ReactMethod
     public void getDisplayMedia(Promise promise) {
         ThreadUtils.runOnExecutor(() -> getUserMediaImpl.getDisplayMedia(promise));
