@@ -4,12 +4,13 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.media.projection.MediaProjectionManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import androidx.core.util.Consumer;
 
 import com.facebook.react.bridge.Arguments;
-import com.facebook.react.bridge.BaseActivityEventListener;
 import com.facebook.react.bridge.Callback;
 import com.facebook.react.bridge.Promise;
 import com.facebook.react.bridge.ReactApplicationContext;
@@ -39,8 +40,6 @@ class GetUserMediaImpl {
      */
     private static final String TAG = WebRTCModule.TAG;
 
-    private static final int PERMISSION_REQUEST_CODE = (int) (Math.random() * Short.MAX_VALUE);
-
     private CameraEnumerator cameraEnumerator;
     private final ReactApplicationContext reactContext;
 
@@ -53,33 +52,13 @@ class GetUserMediaImpl {
 
     private final WebRTCModule webRTCModule;
 
-    private Promise displayMediaPromise;
-    private Intent mediaProjectionPermissionResultData;
+    // Accessed only on the WebRTC executor.
+    private boolean displayMediaPending;
+    private volatile boolean invalidated;
 
     GetUserMediaImpl(WebRTCModule webRTCModule, ReactApplicationContext reactContext) {
         this.webRTCModule = webRTCModule;
         this.reactContext = reactContext;
-
-        reactContext.addActivityEventListener(new BaseActivityEventListener() {
-            @Override
-            public void onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
-                super.onActivityResult(activity, requestCode, resultCode, data);
-                if (requestCode == PERMISSION_REQUEST_CODE) {
-                    if (resultCode != Activity.RESULT_OK) {
-                        displayMediaPromise.reject("DOMException", "NotAllowedError");
-                        displayMediaPromise = null;
-                        return;
-                    }
-
-                    mediaProjectionPermissionResultData = data;
-
-                    ThreadUtils.runOnExecutor(() -> {
-                        MediaProjectionService.launch(activity);
-                        createScreenStream();
-                    });
-                }
-            }
-        });
     }
 
     private AudioTrack createAudioTrack(ReadableMap constraints) {
@@ -195,7 +174,7 @@ class GetUserMediaImpl {
             CameraCaptureController cameraCaptureController =
                     new CameraCaptureController(reactContext.getCurrentActivity(), getCameraEnumerator(), videoConstraintsMap);
 
-            videoTrack = createVideoTrack(cameraCaptureController);
+            videoTrack = createVideoTrack(cameraCaptureController, videoConstraintsMap.hasKey("enableVirtualBackgroud"), videoConstraintsMap.hasKey("enableBlurBackgroud"), videoConstraintsMap.getString("backgroundImageBase64"));
         }
 
         if (audioTrack == null && videoTrack == null) {
@@ -253,8 +232,12 @@ class GetUserMediaImpl {
         }
     }
 
+    void invalidate() {
+        invalidated = true;
+    }
+
     void getDisplayMedia(Promise promise) {
-        if (this.displayMediaPromise != null) {
+        if (displayMediaPending) {
             promise.reject(new RuntimeException("Another operation is pending."));
             return;
         }
@@ -265,31 +248,50 @@ class GetUserMediaImpl {
             return;
         }
 
-        this.displayMediaPromise = promise;
-
-        MediaProjectionManager mediaProjectionManager =
-                (MediaProjectionManager) currentActivity.getApplication().getSystemService(
-                        Context.MEDIA_PROJECTION_SERVICE);
-
-        if (mediaProjectionManager != null) {
-            UiThreadUtil.runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    currentActivity.startActivityForResult(
-                            mediaProjectionManager.createScreenCaptureIntent(), PERMISSION_REQUEST_CODE);
-                }
-            });
-
-        } else {
+        MediaProjectionManager manager =
+                (MediaProjectionManager) currentActivity.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (manager == null) {
             promise.reject(new RuntimeException("MediaProjectionManager is null."));
+            return;
+        }
+
+        displayMediaPending = true;
+        UiThreadUtil.runOnUiThread(() -> {
+            try {
+                ScreenCapturePermissionFragment.launch(currentActivity, manager.createScreenCaptureIntent(),
+                        (activity, data) -> ThreadUtils.runOnExecutor(
+                                () -> onScreenCaptureResult(activity, data, promise)));
+            } catch (RuntimeException e) {
+                ThreadUtils.runOnExecutor(() -> {
+                    displayMediaPending = false;
+                    promise.reject(e);
+                });
+            }
+        });
+    }
+
+    private void onScreenCaptureResult(Activity activity, Intent data, Promise promise) {
+        displayMediaPending = false;
+        if (invalidated) {
+            return;
+        }
+        if (data == null) {
+            promise.reject("DOMException", "NotAllowedError");
+            return;
+        }
+        try {
+            MediaProjectionService.launch(activity);
+            createScreenStream(activity, data, promise);
+        } catch (RuntimeException e) {
+            promise.reject(e);
         }
     }
 
-    private void createScreenStream() {
-        VideoTrack track = createScreenTrack();
+    private void createScreenStream(Activity activity, Intent permissionData, Promise promise) {
+        VideoTrack track = createScreenTrack(activity, permissionData);
 
         if (track == null) {
-            displayMediaPromise.reject(new RuntimeException("ScreenTrack is null."));
+            promise.reject(new RuntimeException("ScreenTrack is null."));
         } else {
             createStream(new MediaStreamTrack[] {track}, (streamId, tracksInfo) -> {
                 WritableMap data = Arguments.createMap();
@@ -297,17 +299,13 @@ class GetUserMediaImpl {
                 data.putString("streamId", streamId);
 
                 if (tracksInfo.size() == 0) {
-                    displayMediaPromise.reject(new RuntimeException("No ScreenTrackInfo found."));
+                    promise.reject(new RuntimeException("No ScreenTrackInfo found."));
                 } else {
                     data.putMap("track", tracksInfo.get(0));
-                    displayMediaPromise.resolve(data);
+                    promise.resolve(data);
                 }
             });
         }
-
-        // Cleanup
-        mediaProjectionPermissionResultData = null;
-        displayMediaPromise = null;
     }
 
     void createStream(MediaStreamTrack[] tracks, BiConsumer<String, ArrayList<WritableMap>> successCallback) {
@@ -358,16 +356,17 @@ class GetUserMediaImpl {
         successCallback.accept(streamId, tracksInfo);
     }
 
-    private VideoTrack createScreenTrack() {
-        DisplayMetrics displayMetrics = DisplayUtils.getDisplayMetrics(reactContext.getCurrentActivity());
+    private VideoTrack createScreenTrack(Activity activity, Intent permissionData) {
+        DisplayMetrics displayMetrics = DisplayUtils.getDisplayMetrics(activity);
         int width = displayMetrics.widthPixels;
         int height = displayMetrics.heightPixels;
-        ScreenCaptureController screenCaptureController = new ScreenCaptureController(
-                reactContext.getCurrentActivity(), width, height, mediaProjectionPermissionResultData);
-        return createVideoTrack(screenCaptureController);
+        ScreenCaptureController screenCaptureController
+            = new ScreenCaptureController(activity, width, height, permissionData);
+        return createVideoTrack(screenCaptureController, false, false, "");
     }
 
-    VideoTrack createVideoTrack(AbstractVideoCaptureController videoCaptureController) {
+    VideoTrack createVideoTrack(AbstractVideoCaptureController videoCaptureController,
+            boolean enableVirtualBackgroud, boolean enableBlurBackgroud, String backgroundImageBase64) {
         videoCaptureController.initializeVideoCapturer();
 
         VideoCapturer videoCapturer = videoCaptureController.videoCapturer;
@@ -392,12 +391,19 @@ class GetUserMediaImpl {
         VideoSource videoSource = pcFactory.createVideoSource(videoCapturer.isScreencast());
         videoCapturer.initialize(surfaceTextureHelper, reactContext, videoSource.getCapturerObserver());
 
-        VideoTrack track = pcFactory.createVideoTrack(id, videoSource);
+        if (enableVirtualBackgroud || enableBlurBackgroud) {
+            VideoProcessor p = new VirtualBackgroundVideoProcessor(reactContext, surfaceTextureHelper, enableVirtualBackgroud, enableBlurBackgroud, backgroundImageBase64);
+            videoSource.setVideoProcessor(p);
+        }
+
+        String videoTrackId = UUID.randomUUID().toString();
+        VideoTrack track = pcFactory.createVideoTrack(videoTrackId, videoSource);
 
         track.setEnabled(true);
-        tracks.put(id, new TrackPrivate(track, videoSource, videoCaptureController, surfaceTextureHelper));
-
-        videoCaptureController.startCapture();
+        tracks.put(videoTrackId, new TrackPrivate(track, videoSource, videoCaptureController, surfaceTextureHelper));
+        
+        // Delay fix issue with app freezing on fold devices
+        new Handler(Looper.getMainLooper()).postDelayed(videoCaptureController::startCapture, 250);
 
         return track;
     }

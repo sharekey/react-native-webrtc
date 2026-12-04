@@ -18,6 +18,7 @@ android {
         targetSdkVersion safeExtGet('targetSdkVersion', 24)
         versionCode 1
         versionName "1.0"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
     // WebRTC requires Java 8 features
@@ -29,7 +30,15 @@ android {
 }
 
 dependencies {
+    androidTestImplementation 'androidx.test:runner:1.4.0'
+    androidTestImplementation 'junit:junit:4.13.2'
+
     implementation 'com.facebook.react:react-native:+'
     api 'org.jitsi:webrtc:124.+'
     implementation "androidx.core:core:1.7.0"
+
+    implementation "com.google.android.gms:play-services-tasks:18.2.0"
+    implementation "com.google.android.gms:play-services-mlkit-face-detection:17.1.0"
+    implementation "com.google.mlkit:segmentation-selfie:16.0.0-beta6"
+    implementation "com.google.mlkit:camera:16.0.0-beta3"
 }
